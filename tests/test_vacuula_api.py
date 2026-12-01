@@ -65,6 +65,30 @@ def test_robot_state_gen4_parsing():
     assert state.schedule_enabled is True
 
 
+@pytest.mark.parametrize(
+    ("severity", "blocking"), [("warning", False), ("error", True)]
+)
+def test_gen4_body_state_with_live_error(severity, blocking):
+    """Parse current Gen4 commands and error severity from a state payload."""
+    state = VacuulaRobotState.from_raw(
+        {
+            "body": {
+                "state": "busy",
+                "action": "cleaning",
+                "available_commands": {"pause": True, "start": False},
+                "details": {"charge": 73},
+                "errors": [{"code": "lw_hanging", "severity": severity}],
+            }
+        },
+        "neato.gen4",
+    )
+    assert state.action_description == "cleaning"
+    assert state.available_commands == {"pause": True, "start": False}
+    assert state.battery_level == 73
+    assert state.error == "lw_hanging"
+    assert state.is_blocking_error is blocking
+
+
 def test_robot_is_gen4_property():
     """Test VacuulaRobot is_gen4 property detection."""
     r_gen3 = VacuulaRobot(

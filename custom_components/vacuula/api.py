@@ -7,6 +7,7 @@ import json
 import logging
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
@@ -218,16 +219,11 @@ class VacuulaApiClient:
 
     async def async_get_runs(self, serial: str) -> list[dict[str, Any]]:
         """Fetch historical cleaning runs for a robot."""
-        try:
-            data = await self._request("GET", f"/api/robot/{serial}/runs")
-            if isinstance(data, list):
-                return data
-            if isinstance(data, dict):
-                return data.get("runs", [])
-            return []
-        except VacuulaError as err:
-            _LOGGER.debug("Could not fetch cleaning runs for %s: %s", serial, err)
-            return []
+        data = await self._request("GET", f"/api/robot/{serial}/runs")
+        runs = data.get("runs") if isinstance(data, dict) else data
+        if not isinstance(runs, list):
+            raise VacuulaResponseError("Unexpected cleaning history response")
+        return [run for run in runs if isinstance(run, dict)]
 
     async def async_get_run_detail(self, serial: str, run_id: str) -> dict[str, Any]:
         """Fetch detail and RLE path of a cleaning run."""
@@ -524,11 +520,19 @@ class VacuulaApiClient:
         )
 
     async def async_listen_events(
-        self, on_event: Callable[[dict[str, Any]], Any]
+        self,
+        on_event: Callable[[dict[str, Any]], Any],
+        *,
+        serial: str | None = None,
     ) -> None:
-        """Connect to Server-Sent Events (SSE) endpoint and dispatch events."""
+        """Listen for server events or events from one robot."""
         session = await self._get_session()
-        url = f"{self.base_url}/api/events"
+        path = (
+            "/api/events"
+            if serial is None
+            else f"/api/robot/{quote(serial, safe='')}/connect"
+        )
+        url = f"{self.base_url}{path}"
         backoff = 1.0
 
         while not self._stop_events:
@@ -548,38 +552,40 @@ class VacuulaApiClient:
                         backoff = min(backoff * 2, 30.0)
                         continue
 
-                    backoff = 1.0
-                    buffer = ""
-                    async for chunk in response.content.iter_any():
+                    lines: list[str] = []
+                    async for raw_line in response.content:
                         if self._stop_events:
                             break
-                        buffer += chunk.decode("utf-8", errors="replace")
-                        while "\n\n" in buffer:
-                            message, buffer = buffer.split("\n\n", 1)
-                            event_data = self._parse_sse_message(message)
-                            if event_data:
-                                try:
-                                    if asyncio.iscoroutinefunction(on_event):
-                                        await on_event(event_data)
-                                    else:
-                                        on_event(event_data)
-                                except Exception:
-                                    _LOGGER.exception("Error in SSE event callback")
+                        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                        if line:
+                            lines.append(line)
+                            continue
+
+                        event_data = self._parse_sse_message("\n".join(lines))
+                        lines.clear()
+                        if not event_data:
+                            continue
+                        backoff = 1.0
+                        if serial is not None:
+                            event_data["serial"] = serial
+                        try:
+                            if asyncio.iscoroutinefunction(on_event):
+                                await on_event(event_data)
+                            else:
+                                on_event(event_data)
+                        except Exception:
+                            _LOGGER.exception("Error in SSE event callback")
 
             except (TimeoutError, aiohttp.ClientError) as err:
-                if not self._stop_events:
-                    _LOGGER.debug(
-                        "SSE disconnected: %s; reconnecting in %.1fs", err, backoff
-                    )
-                    await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2, 30.0)
+                _LOGGER.debug("SSE disconnected: %s", err)
             except asyncio.CancelledError:
                 break
             except Exception:
-                if not self._stop_events:
-                    _LOGGER.exception("Unexpected error in SSE listener")
-                    await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2, 30.0)
+                _LOGGER.exception("Unexpected error in SSE listener")
+
+            if not self._stop_events:
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
 
     @staticmethod
     def _parse_sse_message(message: str) -> dict[str, Any] | None:

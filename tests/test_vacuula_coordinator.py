@@ -102,6 +102,41 @@ async def test_coordinator_initial_refresh(hass: HomeAssistant, mock_api) -> Non
     assert discovered_robots[0].serial == "ROBOT-GEN3"
 
 
+async def test_coordinator_updates_run_history_with_cached_maps(
+    hass: HomeAssistant, mock_api
+) -> None:
+    """Refresh cleaning statistics while keeping the cached maps."""
+    entry = MockConfigEntry(domain=DOMAIN, data={"host": "127.0.0.1"})
+    entry.add_to_hass(hass)
+    coordinator = VacuulaDataUpdateCoordinator(hass, mock_api, entry)
+    await coordinator.async_refresh()
+
+    mock_api.async_get_runs.return_value = [
+        {"id": "old", "timing": {"start": "2026-01-01T10:00:00Z"}},
+        {
+            "id": "new",
+            "timing": {
+                "start": "2026-01-02T10:00:00Z",
+                "end": "2026-01-02T10:05:00Z",
+            },
+            "runs": [{"stats": {"area": 16.73}}],
+        },
+    ]
+    await coordinator.async_refresh()
+    robot = coordinator.data.robots["ROBOT-GEN3"]
+    assert robot.last_clean_area == 16.7
+    assert robot.last_clean_duration == 300
+    assert robot.total_cleans == 2
+    mock_api.async_get_maps.assert_awaited_once()
+    mock_api.async_get_run_detail.assert_awaited_once_with("ROBOT-GEN3", "new")
+
+    await coordinator.async_refresh()
+    mock_api.async_get_run_detail.assert_awaited_once()
+    mock_api.async_get_runs.side_effect = VacuulaConnectionError("timeout")
+    await coordinator.async_refresh()
+    assert coordinator.data.robots["ROBOT-GEN3"].last_clean_area == 16.7
+
+
 async def test_coordinator_auth_failure(hass: HomeAssistant, mock_api) -> None:
     """Test auth failure raises ConfigEntryAuthFailed."""
     mock_api.async_get_server_info = AsyncMock(
