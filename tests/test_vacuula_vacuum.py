@@ -25,6 +25,7 @@ from homeassistant.components.vacuum import (
     VacuumEntityFeature,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 
@@ -184,6 +185,36 @@ async def test_vacuum_supported_features(mock_vacuum_setup) -> None:
     assert not (features_gen4 & VacuumEntityFeature.CLEAN_SPOT)
     # Gen4 without zones does not report FEATURE_CLEAN_AREA
     assert not (features_gen4 & FEATURE_CLEAN_AREA)
+
+
+async def test_gen4_commands_follow_reported_availability(mock_vacuum_setup) -> None:
+    """Expose available controls and reject disallowed service calls."""
+    entry, coordinator, api, _, robot = mock_vacuum_setup
+    vacuum = VacuulaVacuumEntity(coordinator, "SN-GEN4", entry)
+    robot.state.action_description = "paused"
+    robot.state.available_commands = {"resume": True, "return_to_base": True}
+    features = vacuum.supported_features
+    assert features & VacuumEntityFeature.START
+    assert features & VacuumEntityFeature.RETURN_HOME
+    assert not (features & VacuumEntityFeature.PAUSE)
+    assert not (features & VacuumEntityFeature.STOP)
+
+    with pytest.raises(HomeAssistantError, match="cannot pause"):
+        await vacuum.async_pause()
+    with pytest.raises(HomeAssistantError, match="cannot stop"):
+        await vacuum.async_stop()
+    api.async_pause_cleaning.assert_not_awaited()
+    api.async_stop_cleaning.assert_not_awaited()
+
+    api.async_get_robot_state = AsyncMock(
+        return_value=VacuulaRobotState(
+            action_description="cleaning", available_commands={"pause": True}
+        )
+    )
+    await vacuum.async_start()
+    api.async_resume_cleaning.assert_awaited_once_with("SN-GEN4", "gen4")
+    assert vacuum.supported_features & VacuumEntityFeature.PAUSE
+    assert not (vacuum.supported_features & VacuumEntityFeature.START)
 
 
 async def test_vacuum_commands(mock_vacuum_setup) -> None:

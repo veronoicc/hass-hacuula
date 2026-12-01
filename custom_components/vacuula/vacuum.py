@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -12,6 +13,7 @@ from homeassistant.components.vacuum import (
     VacuumEntityFeature,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -148,7 +150,7 @@ class VacuulaVacuumEntity(
             return None
 
         state = robot.state
-        if state.error:
+        if state.error and state.is_blocking_error is not False:
             return VacuumActivity.ERROR
 
         # Gen3 numeric state check
@@ -197,22 +199,37 @@ class VacuulaVacuumEntity(
     def supported_features(self) -> VacuumEntityFeature:
         """Flag supported features for this vacuum."""
         features = (
-            VacuumEntityFeature.START
-            | VacuumEntityFeature.PAUSE
-            | VacuumEntityFeature.STOP
-            | VacuumEntityFeature.RETURN_HOME
-            | VacuumEntityFeature.LOCATE
-            | VacuumEntityFeature.BATTERY
+            VacuumEntityFeature.LOCATE
             | VacuumEntityFeature.STATE
+            | getattr(VacuumEntityFeature, "BATTERY", 0)
             | VacuumEntityFeature.FAN_SPEED
         )
 
         robot = self.robot
-        if robot:
-            if not robot.is_gen4:
-                features |= VacuumEntityFeature.CLEAN_SPOT
-            if robot.zones:
-                features |= FEATURE_CLEAN_AREA
+        commands = robot.state.available_commands if robot and robot.is_gen4 else None
+        if commands is not None:
+            start_command = "resume" if self.activity == VacuumActivity.PAUSED else "start"
+            if commands.get(start_command, False):
+                features |= VacuumEntityFeature.START
+            if commands.get("pause", False):
+                features |= VacuumEntityFeature.PAUSE
+            if commands.get("cancel", False):
+                features |= VacuumEntityFeature.STOP
+            if commands.get("pause", False) or commands.get("return_to_base", False):
+                features |= VacuumEntityFeature.RETURN_HOME
+        else:
+            features |= (
+                VacuumEntityFeature.START
+                | VacuumEntityFeature.PAUSE
+                | VacuumEntityFeature.STOP
+            )
+            if robot:
+                features |= VacuumEntityFeature.RETURN_HOME
+                if not robot.is_gen4:
+                    features |= VacuumEntityFeature.CLEAN_SPOT
+
+        if robot and robot.zones:
+            features |= FEATURE_CLEAN_AREA
 
         return features
 
@@ -240,13 +257,56 @@ class VacuulaVacuumEntity(
             "maps": maps_payload,
         }
 
+    async def _async_refresh_after_command(
+        self, robot: VacuulaRobot, previous_commands: dict[str, bool] | None
+    ) -> None:
+        """Refresh Gen4 controls after the robot has processed the command."""
+        if not robot.is_gen4 or previous_commands is None:
+            await self.coordinator.async_request_refresh()
+            return
+
+        latest = None
+        for attempt in range(6):
+            if attempt:
+                await asyncio.sleep(0.6)
+            state = await self.coordinator.api.async_get_robot_state(
+                self._serial, robot.robot_type
+            )
+            current_robot = self.robot
+            if current_robot and current_robot.state.available_commands != previous_commands:
+                return
+            if state.available_commands is not None:
+                latest = state
+                if state.available_commands != previous_commands:
+                    break
+
+        current_robot = self.robot
+        if latest is not None and current_robot is not None:
+            current_robot.state = latest
+            self.coordinator.async_update_listeners()
+        else:
+            await self.coordinator.async_request_refresh()
+
     async def async_start(self) -> None:
         """Start or resume cleaning."""
         robot = self.robot
         if not robot:
             return
+        previous_commands = robot.state.available_commands
 
-        if self.activity == VacuumActivity.PAUSED:
+        paused = self.activity == VacuumActivity.PAUSED
+        command = "resume" if paused else "start"
+        if (
+            robot.is_gen4
+            and previous_commands is not None
+            and not previous_commands.get(command, False)
+        ):
+            action = "resume" if paused else "start"
+            raise HomeAssistantError(
+                f"{robot.name} cannot {action} cleaning in its current state"
+            )
+
+        if paused:
             await self.coordinator.api.async_resume_cleaning(
                 self._serial, robot.robot_type
             )
@@ -276,31 +336,81 @@ class VacuulaVacuumEntity(
                     mode=mode,
                     nav_mode=nav_mode,
                 )
-        await self.coordinator.async_request_refresh()
+        await self._async_refresh_after_command(robot, previous_commands)
 
     async def async_pause(self) -> None:
         """Pause cleaning."""
         robot = self.robot
         if not robot:
             return
+        previous_commands = robot.state.available_commands
+        if (
+            robot.is_gen4
+            and previous_commands is not None
+            and not previous_commands.get("pause", False)
+        ):
+            raise HomeAssistantError(
+                f"{robot.name} cannot pause cleaning in its current state"
+            )
         await self.coordinator.api.async_pause_cleaning(self._serial, robot.robot_type)
-        await self.coordinator.async_request_refresh()
+        await self._async_refresh_after_command(robot, previous_commands)
 
     async def async_stop(self, **kwargs: Any) -> None:
         """Stop cleaning."""
         robot = self.robot
         if not robot:
             return
+        previous_commands = robot.state.available_commands
+        if (
+            robot.is_gen4
+            and previous_commands is not None
+            and not previous_commands.get("cancel", False)
+        ):
+            raise HomeAssistantError(
+                f"{robot.name} cannot stop cleaning in its current state"
+            )
         await self.coordinator.api.async_stop_cleaning(self._serial, robot.robot_type)
-        await self.coordinator.async_request_refresh()
+        await self._async_refresh_after_command(robot, previous_commands)
 
     async def async_return_to_base(self, **kwargs: Any) -> None:
-        """Return to docking station."""
+        """Return robot to base respecting Gen4 command availability."""
         robot = self.robot
         if not robot:
             return
-        await self.coordinator.api.async_send_to_base(self._serial, robot.robot_type)
-        await self.coordinator.async_request_refresh()
+        previous_commands = robot.state.available_commands
+
+        if (
+            robot.is_gen4
+            and previous_commands is not None
+            and not previous_commands.get("return_to_base", False)
+        ):
+            if previous_commands.get("pause", False):
+                await self.coordinator.api.async_pause_cleaning(
+                    self._serial, robot.robot_type
+                )
+
+                await asyncio.sleep(3.5)
+
+                state = await self.coordinator.api.async_get_robot_state(
+                    self._serial, robot.robot_type
+                )
+
+                previous_commands = state.available_commands
+                if not previous_commands or not previous_commands.get("return_to_base", False):
+                    await self.coordinator.async_request_refresh()
+                    raise HomeAssistantError(
+                        f"{robot.name} cannot return to base after pausing"
+                    )
+
+            else:
+                raise HomeAssistantError(
+                    f"{robot.name} cannot return to base in its current state"
+                )
+
+        await self.coordinator.api.async_send_to_base(
+            self._serial, robot.robot_type
+        )
+        await self._async_refresh_after_command(robot, previous_commands)
 
     async def async_locate(self, **kwargs: Any) -> None:
         """Locate the vacuum by playing identify chime."""

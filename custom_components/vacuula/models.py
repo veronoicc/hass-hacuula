@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-
 @dataclass
 class VacuulaServerInfo:
     """Vacuula server metadata."""
@@ -14,7 +13,6 @@ class VacuulaServerInfo:
     ports: dict[str, Any] = field(default_factory=dict)
     timezone: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
-
 
 @dataclass
 class VacuulaZone:
@@ -27,7 +25,6 @@ class VacuulaZone:
     boundary_type: str = "polygon"
     vertices: list[list[float]] = field(default_factory=list)
 
-
 @dataclass
 class VacuulaMap:
     """Robot persistent floor map."""
@@ -35,7 +32,6 @@ class VacuulaMap:
     id: str
     name: str
     zones: list[VacuulaZone] = field(default_factory=list)
-
 
 @dataclass
 class VacuulaRobotState:
@@ -51,6 +47,8 @@ class VacuulaRobotState:
     is_bin_full: bool = False
     schedule_enabled: bool = False
     raw_state: dict[str, Any] = field(default_factory=dict)
+    available_commands: dict[str, bool] | None = None
+    is_blocking_error: bool | None = None
 
     @classmethod
     def from_raw(
@@ -60,7 +58,9 @@ class VacuulaRobotState:
         if not raw:
             return cls()
 
-        data = raw.get("data", raw)
+        data = raw.get("body", raw.get("data", raw))
+        if not isinstance(data, dict):
+            return cls()
         is_gen4 = "gen4" in robot_type.lower() or any(
             g in robot_type.lower() for g in ("d8", "d9", "d10")
         )
@@ -119,13 +119,20 @@ class VacuulaRobotState:
         """Parse Neato Gen4 state.show response."""
         battery = data.get("battery", {})
         status = data.get("status", {})
+        details = data.get("details", {})
         dock = data.get("dock", {})
         dirtbin = data.get("dirtbin", {})
         schedule = data.get("schedule", {})
+        commands = data.get("available_commands")
 
-        state_str = str(status.get("state", "idle")).lower()
+        state_str = str(
+            status.get("state") or data.get("state", "idle")
+        ).lower()
 
-        # Normalize action description
+        # Real Gen4 responses use state="busy" and action="cleaning"
+        if state_str == "busy":
+            state_str = str(data.get("action") or "busy").lower()
+
         if state_str in ("cleaning", "running"):
             action_description = "cleaning"
         elif state_str in ("docking", "returning"):
@@ -139,23 +146,58 @@ class VacuulaRobotState:
         else:
             action_description = state_str
 
-        is_docked = bool(dock.get("docked", False)) or state_str == "docked"
-        is_charging = bool(battery.get("charging", False))
-        is_bin_full = bool(dirtbin.get("alert", False) or dirtbin.get("full", False))
+        is_docked = bool(
+            details.get("is_docked", dock.get("docked", False))
+        ) or state_str == "docked"
+
+        is_charging = bool(
+            details.get("is_charging", battery.get("charging", False))
+        )
+
+        is_bin_full = bool(
+            dirtbin.get("alert", False) or dirtbin.get("full", False)
+        )
 
         error = status.get("error") or data.get("error")
+        is_blocking_error = None
+        errors = data.get("errors")
+        if isinstance(errors, list):
+            reported = [
+                item for item in errors
+                if isinstance(item, dict)
+                and isinstance(item.get("code"), str)
+                and item["code"].strip()
+            ]
+            if reported:
+                codes = sorted({item["code"].strip() for item in reported})
+                is_blocking_error = bool(error) or any(
+                    item.get("severity") in ("error", "critical")
+                    for item in reported
+                )
+                error = ", ".join(codes)
 
         return cls(
             state_code=None,
             action_code=None,
             action_description=action_description,
             error=str(error) if error else None,
-            battery_level=int(battery.get("level", battery.get("charge", 0))),
+            battery_level=int(
+                details.get(
+                    "charge",
+                    battery.get("level", battery.get("charge", 0))
+                )
+            ),
             is_charging=is_charging,
             is_docked=is_docked,
             is_bin_full=is_bin_full,
             schedule_enabled=bool(schedule.get("enabled", False)),
+            available_commands=(
+                {name: value for name, value in commands.items() if isinstance(value, bool)}
+                if isinstance(commands, dict)
+                else None
+            ),
             raw_state=raw,
+            is_blocking_error=is_blocking_error,
         )
 
 
@@ -192,7 +234,6 @@ class VacuulaRobot:
         t = self.robot_type.lower()
         m = self.model.lower()
         return "gen4" in t or any(g in t or g in m for g in ("d8", "d9", "d10"))
-
 
 @dataclass
 class VacuulaData:
